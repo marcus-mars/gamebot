@@ -11,11 +11,13 @@ intents.voice_states = True
 
 class Bot(commands.Bot):
     async def setup_hook(self):
+        await self.load_extension("murder")
         await self.tree.sync()
 
 
 bot = Bot(command_prefix="!", intents=intents)
 sessions = {}  # channel_id -> Session
+bot.sessions = sessions
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 
