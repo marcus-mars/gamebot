@@ -8,6 +8,7 @@ MARCUS GAMES - Discord.py 2.x
 from __future__ import annotations
 
 import random
+import re
 import asyncio
 from dataclasses import dataclass, field
 from typing import Optional
@@ -64,6 +65,15 @@ CASES = [
     ("المصعد الغريب", "رجل يصعد للطابق العاشر وينزل من السابع. الحقيقة: قصير القامة ولا يصل لزر العاشر إلا بمساعدة."),
 ]
 
+# كلمات الحل لكل قضية: يفوز من يذكر كلمة من مجموعتين مختلفتين. التلميح = أول كلمة في المجموعة.
+CASE_KEYS = {
+    "الغرفة المغلقة": [["ثلج", "الثلج"], ["ذاب", "ذوبان", "يذوب", "دمية"]],
+    "الشاهد الكاذب": [["وقت", "الوقت", "وقتا", "توقيت"], ["ظل", "الظل", "الظلال"]],
+    "رسالة منتصف الليل": [["مجدولة", "مجدول", "جدولة"], ["مسبقا", "مسبق", "تلقائية", "تلقائي"]],
+    "اختفاء اللوحة": [["نسخة", "مزورة", "تقليد", "مقلدة"], ["استبدال", "استبدلت", "بدلوا", "الصيانة", "صيانة"]],
+    "المصعد الغريب": [["قصير", "قصيرة", "القامة", "قامة"], ["زر", "الزر", "يصل", "يوصل"]],
+}
+
 HOTEL_EVENTS = [
     "تسمعون طرقًا من الغرفة 13 رغم أن سجل الفندق يقول إنها فارغة.",
     "تظهر بطاقة مفتاح جديدة تحت باب أحد اللاعبين.",
@@ -86,6 +96,47 @@ async def send_private(member: discord.Member, text: str):
         return True
     except discord.Forbidden:
         return False
+
+
+_AR = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def norm(t: str) -> str:
+    t = t.translate(_AR).strip().lower()
+    t = re.sub("[\u064B-\u0652\u0640]", "", t)
+    t = re.sub("[أإآ]", "ا", t)
+    return t.replace("ة", "ه").replace("ى", "ي")
+
+
+async def messages(bot, channel, seconds: float):
+    """يمرّ على رسائل اللاعبين في القناة حتى ينتهي الوقت."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while True:
+        left = end - loop.time()
+        if left <= 0:
+            return
+        try:
+            m = await bot.wait_for(
+                "message", timeout=left,
+                check=lambda m: m.channel.id == channel.id and not m.author.bot)
+        except asyncio.TimeoutError:
+            return
+        yield m
+
+
+CLUES = [
+    "وُجدت بصمات على النافذة الخلفية.",
+    "شهد أحد الجيران أن الأضواء انطفأت قبل منتصف الليل.",
+    "هناك أثر طين على السجادة قرب الباب.",
+    "الكاميرا الأمامية توقفت عن العمل لعشر دقائق.",
+    "سُمع صوت إغلاق باب في الساعة الثانية فجرًا.",
+    "وُجدت قفازات مرمية خلف المبنى.",
+    "الهاتف المفقود آخر اتصال له كان قبل الجريمة بساعة.",
+    "رائحة عطر قوي في الغرفة لا تخص الضحية.",
+    "مفتاح الغرفة لم يكن مكسورًا، فالقاتل دخل بهدوء.",
+    "أحدهم غيّر روايته مرتين أثناء التحقيق.",
+]
 
 
 @dataclass
@@ -114,6 +165,26 @@ class KingGame:
     public_speaker: Optional[int] = None
 
 
+class Verdict(discord.ui.View):
+    def __init__(self, accused_id: int):
+        super().__init__(timeout=None)
+        self.accused_id, self.votes = accused_id, {}
+
+    async def _vote(self, i: discord.Interaction, guilty: bool):
+        if i.user.id == self.accused_id:
+            return await i.response.send_message("المتهم ما يصوّت.", ephemeral=True)
+        self.votes[i.user.id] = guilty
+        await i.response.send_message("تم تسجيل صوتك.", ephemeral=True)
+
+    @discord.ui.button(label="مذنب", emoji="🔨", style=discord.ButtonStyle.danger)
+    async def guilty(self, i: discord.Interaction, b: discord.ui.Button):
+        await self._vote(i, True)
+
+    @discord.ui.button(label="بريء", emoji="🕊️", style=discord.ButtonStyle.success)
+    async def innocent(self, i: discord.Interaction, b: discord.ui.Button):
+        await self._vote(i, False)
+
+
 # ----------------------------- واجهة اللعبة -----------------------------
 
 class MarcusGames(commands.Cog):
@@ -121,17 +192,44 @@ class MarcusGames(commands.Cog):
         self.bot = bot
         self.crime_games: dict[int, CrimeGame] = {}
         self.king_games: dict[int, KingGame] = {}
+        self.busy: set[int] = set()  # قنوات فيها لعبة يديرها البوت الآن
 
-    # 1) التلميحات والكلمات الممنوعة
+    async def claim(self, interaction: discord.Interaction) -> bool:
+        if interaction.channel_id in self.busy:
+            await interaction.response.send_message("فيه لعبة شغّالة في هذه القناة الآن.", ephemeral=True)
+            return False
+        self.busy.add(interaction.channel_id)
+        return True
+
+    # 1) التلميحات والكلمات الممنوعة (البوت هو الهوست)
     @app_commands.command(name="word_hint", description="ابدأ تحدي التلميحات والكلمات الممنوعة")
     async def word_hint(self, interaction: discord.Interaction):
-        answer, forbidden = random.choice(WORD_BANK)
-        await interaction.response.send_message(
-            f"🎭 **تحدي التلميحات**\n"
-            f"الكلمة المطلوبة: **{answer}**\n"
-            f"🚫 الكلمات الممنوعة: {', '.join(forbidden)}\n"
-            "على اللاعب شرح الكلمة دون استخدام الكلمات الممنوعة. يحدد الهوست الفائز."
-        )
+        if not await self.claim(interaction):
+            return
+        cid, ch = interaction.channel_id, interaction.channel
+        try:
+            answer, forbidden = random.choice(WORD_BANK)
+            who = interaction.user
+            if not await send_private(who, f"🎭 كلمتك: **{answer}**\n🚫 ممنوع: {', '.join(forbidden)}"):
+                return await interaction.response.send_message(
+                    "فعّل استقبال الرسائل الخاصة حتى أرسل لك الكلمة.", ephemeral=True)
+            await interaction.response.send_message(
+                f"🎭 **تحدي التلميحات**\n{who.mention} وصلته الكلمة بالخاص ويشرحها بدون هذه الكلمات:\n"
+                f"🚫 {', '.join(forbidden)}\n⏱️ 60 ثانية. أول من يكتب الكلمة الصحيحة يفوز، "
+                "ومن ينطق كلمة ممنوعة أو الكلمة نفسها يخسر.")
+            result = f"⏰ انتهى الوقت ولا أحد عرف الكلمة. الكلمة: **{answer}**"
+            async for m in messages(self.bot, ch, 60):
+                t = norm(m.content)
+                if m.author.id == who.id:
+                    if norm(answer) in t or any(norm(f) in t for f in forbidden):
+                        result = f"🚫 {who.mention} نطق كلمة ممنوعة وخسر! الكلمة: **{answer}**"
+                        break
+                elif norm(answer) in t:
+                    result = f"🏆 {m.author.mention} عرف الكلمة: **{answer}**"
+                    break
+            await ch.send(result)
+        finally:
+            self.busy.discard(cid)
 
     # 2) قصة رقم عشوائي
     @app_commands.command(name="random_story", description="اختر رقمًا عشوائيًا واكتب قصة مضحكة")
@@ -159,59 +257,144 @@ class MarcusGames(commands.Cog):
             "⏱️ أمام اللاعب دقيقة واحدة لتأليف قصة، ثم يصوّت الحضور لأفضل قصة."
         )
 
-    # 3) لستة اللاعبين / Family Feud
+    # 3) لستة اللاعبين / Family Feud (البوت يدير الأسئلة والنقاط)
     @app_commands.command(name="family_feud", description="سؤال لستة اللاعبين بإجابات مخفية")
-    @app_commands.describe(mode="اختر نوع الأسئلة")
+    @app_commands.describe(mode="اختر نوع الأسئلة", rounds="عدد الأسئلة")
     @app_commands.choices(mode=[
         app_commands.Choice(name="عام", value="general"),
         app_commands.Choice(name="أنمي", value="anime"),
     ])
-    async def family_feud(self, interaction: discord.Interaction, mode: app_commands.Choice[str]):
-        question, answers = random.choice(ANIME_FEUD if mode.value == "anime" else GENERAL_FEUD)
-        # تُعرض الإجابات للهوست فقط عبر الخاص لتبقى مخفية عن اللاعبين.
-        host_ok = await send_private(interaction.user, "إجابات الهوست:\n" + "\n".join(
-            f"{i+1}. {a} — {30-i*4} نقطة" for i, a in enumerate(answers)
-        ))
-        await interaction.response.send_message(
-            f"📝 **FAMILY FEUD – {'ANIME' if mode.value == 'anime' else 'GENERAL'}**\n"
-            f"السؤال: **{question}**\n"
-            "كل لاعب يرسل تخمينًا واحدًا للهوست. الإجابة الصحيحة تأخذ نقاطها حسب ترتيبها، "
-            "والإجابة الخاطئة = صفر. بعد 5 أسئلة يفوز صاحب أعلى مجموع."
-            + ("" if host_ok else "\n⚠️ فعّل استقبال الرسائل الخاصة حتى تصلك إجابات الهوست.")
-        )
+    async def family_feud(self, interaction: discord.Interaction, mode: app_commands.Choice[str],
+                          rounds: app_commands.Range[int, 1, 5] = 3):
+        if not await self.claim(interaction):
+            return
+        cid, ch = interaction.channel_id, interaction.channel
+        try:
+            pool = ANIME_FEUD if mode.value == "anime" else GENERAL_FEUD
+            picked = random.sample(pool, min(rounds, len(pool)))
+            await interaction.response.send_message(
+                f"📝 **FAMILY FEUD – {'ANIME' if mode.value == 'anime' else 'GENERAL'}**\n"
+                f"{len(picked)} أسئلة، 40 ثانية لكل سؤال. كل لاعب له تخمين واحد في كل سؤال.")
+            scores: dict[int, int] = {}
+            for n, (question, answers) in enumerate(picked, 1):
+                found: dict[int, int] = {}  # فهرس الإجابة -> صاحبها
+
+                def board():
+                    rows = [f"{i+1}. " + (f"**{a}** — {30-i*4} ({ch.guild.get_member(found[i]).display_name})"
+                                           if i in found else "▫️▫️▫️")
+                            for i, a in enumerate(answers)]
+                    return f"❓ **السؤال {n}/{len(picked)}:** {question}\n" + "\n".join(rows)
+
+                msg = await ch.send(board())
+                guessed: set[int] = set()
+                async for m in messages(self.bot, ch, 40):
+                    if m.author.id in guessed:
+                        continue
+                    guessed.add(m.author.id)
+                    t = norm(m.content)
+                    for i, a in enumerate(answers):
+                        if i not in found and norm(a) == t:
+                            found[i] = m.author.id
+                            scores[m.author.id] = scores.get(m.author.id, 0) + 30 - i * 4
+                            await m.add_reaction("✅")
+                            await msg.edit(content=board())
+                            break
+                    if len(found) == len(answers):
+                        break
+                missed = [f"{i+1}. {a}" for i, a in enumerate(answers) if i not in found]
+                await ch.send("⏱️ انتهى السؤال." + (f" الإجابات الباقية: {' | '.join(missed)}" if missed else ""))
+            if scores:
+                top = sorted(scores.items(), key=lambda x: -x[1])
+                await ch.send("🏁 **النتيجة النهائية**\n" + "\n".join(
+                    f"{'🏆' if k == 0 else '▫️'} <@{u}> — **{p}** نقطة" for k, (u, p) in enumerate(top)))
+            else:
+                await ch.send("🏁 انتهت اللعبة ولا أحد سجّل نقاطًا.")
+        finally:
+            self.busy.discard(cid)
 
     # 4) تحدي أسئلة الأنمي
     @app_commands.command(name="anime_quiz", description="اسحب سؤال أنمي عشوائي")
     async def anime_quiz(self, interaction: discord.Interaction):
-        q, answers = random.choice(ANIME_QUESTIONS)
-        await interaction.response.send_message(
-            f"🍥 **سؤال أنمي**\n{q}\n"
-            "للهوست: الإجابة المقبولة: " + " / ".join(answers)
-        )
+        if not await self.claim(interaction):
+            return
+        cid, ch = interaction.channel_id, interaction.channel
+        try:
+            q, answers = random.choice(ANIME_QUESTIONS)
+            await interaction.response.send_message(f"🍥 **سؤال أنمي** (20 ثانية)\n{q}")
+            ok = [norm(a) for a in answers]
+            result = f"⏰ انتهى الوقت. الإجابة: **{answers[0]}**"
+            async for m in messages(self.bot, ch, 20):
+                if norm(m.content) in ok:
+                    await m.add_reaction("✅")
+                    result = f"🏆 {m.author.mention} أجاب صح: **{answers[0]}**"
+                    break
+            await ch.send(result)
+        finally:
+            self.busy.discard(cid)
 
-    # 5) المحقق والمجرم (قضية نعم/لا)
-    @app_commands.command(name="detective_case", description="ابدأ قضية تحقيق بنظام نعم أو لا")
+    # 5) المحقق والمجرم (قضية)
+    @app_commands.command(name="detective_case", description="ابدأ قضية تحقيق، والبوت يحكم على النظريات")
     async def detective_case(self, interaction: discord.Interaction):
-        title, solution = random.choice(CASES)
-        await send_private(interaction.user, f"🔐 حل قضية {title}:\n{solution}")
-        await interaction.response.send_message(
-            f"🕵️ **قضية: {title}**\n"
-            "لدى اللاعبين 3 دقائق لطرح الأسئلة. الإجابات المسموحة: نعم / لا / غير مهم.\n"
-            "للهوست: أرسل الحل في الخاص. التلميحات 3، وكل تلميح يقلل النقاط.\n"
-            "النقاط: 10 إذا حلّوها خلال الدقيقة الأولى، 7 خلال الثانية، 5 خلال الثالثة، "
-            "و+2 إذا كانت النظرية النهائية صحيحة بعد الوقت."
-        )
+        if not await self.claim(interaction):
+            return
+        cid, ch = interaction.channel_id, interaction.channel
+        try:
+            title, text = random.choice(CASES)
+            story, truth = [x.strip() for x in text.split("الحقيقة:")]
+            groups = CASE_KEYS[title]
+            await interaction.response.send_message(
+                f"🕵️ **قضية: {title}**\n{story}\n"
+                "⏱️ 3 دقائق. اكتبوا نظرياتكم في الشات، وأنا أحكم عليها. أعطيكم تلميحًا بعد دقيقة وتلميحًا آخر بعد دقيقتين.")
+
+            async def hint(delay, word):
+                await asyncio.sleep(delay)
+                await ch.send(f"💡 تلميح: الحل له علاقة بكلمة **{word}**")
+
+            tasks = [asyncio.create_task(hint(60 * (k + 1), g[0])) for k, g in enumerate(groups)]
+            result = f"⏰ انتهى الوقت. الحل: {truth}"
+            try:
+                async for m in messages(self.bot, ch, 180):
+                    words = {norm(w) for w in re.findall(r"\w+", m.content)}
+                    hits = sum(1 for g in groups if any(norm(v) in words for v in g))
+                    if hits >= 2:
+                        await m.add_reaction("🎯")
+                        result = f"🎯 {m.author.mention} حلّها! الحل: {truth}"
+                        break
+            finally:
+                for t in tasks:
+                    t.cancel()
+            await ch.send(result)
+        finally:
+            self.busy.discard(cid)
 
     # 6) الفندق رقم 13
     @app_commands.command(name="hotel_13", description="ابدأ حدثًا من لعبة الفندق رقم 13")
     async def hotel_13(self, interaction: discord.Interaction):
-        event = random.choice(HOTEL_EVENTS)
-        await interaction.response.send_message(
-            "🏨 **الفندق رقم 13**\n"
-            f"📢 الحدث: {event}\n"
-            "يتناقش اللاعبون ويختار كل واحد قراره، ثم يصوّت الحضور على الشخص الأكثر اشتباهًا. "
-            "الهوست يدير كشف الأدلة والكائن المتخفي."
-        )
+        if not await self.claim(interaction):
+            return
+        cid, ch = interaction.channel_id, interaction.channel
+        try:
+            await interaction.response.send_message(
+                f"🏨 **الفندق رقم 13**\n📢 الحدث: {random.choice(HOTEL_EVENTS)}\n"
+                "⏱️ عندكم 90 ثانية للنقاش، ثم أفتح التصويت.")
+            await asyncio.sleep(90)
+            await ch.send("🗳️ **التصويت!** منشن الشخص الأكثر اشتباهًا خلال 30 ثانية (صوت واحد لكل لاعب).")
+            votes: dict[int, int] = {}
+            async for m in messages(self.bot, ch, 30):
+                targets = [u for u in m.mentions if not u.bot]
+                if targets and m.author.id not in votes:
+                    votes[m.author.id] = targets[0].id
+                    await m.add_reaction("🗳️")
+            if not votes:
+                return await ch.send("ما صوّت أحد، الفندق ينجو هذه المرة 🏨")
+            counts: dict[int, int] = {}
+            for t in votes.values():
+                counts[t] = counts.get(t, 0) + 1
+            top = max(counts.values())
+            names = " و".join(f"<@{u}>" for u, c in counts.items() if c == top)
+            await ch.send(f"🚨 الأكثر اشتباهًا: {names} بـ **{top}** صوت.")
+        finally:
+            self.busy.discard(cid)
 
     # 7) المجرم بيننا - نسخة 3 لاعبين
     @app_commands.command(name="among_criminal", description="ابدأ المجرم بيننا لثلاثة لاعبين")
@@ -231,15 +414,35 @@ class MarcusGames(commands.Cog):
             "بعدها اتهام واحد وتصويت نهائي. المجرم يحاول النجاة، والمحقق والشاهد يكشفانه."
         )
 
-    # 8) محكمة ون بيس المجنونة
+    # 8) محكمة ون بيس المجنونة (البوت هو القاضي)
     @app_commands.command(name="one_piece_court", description="ابدأ محكمة ون بيس المجنونة")
-    async def one_piece_court(self, interaction: discord.Interaction, accused: discord.Member):
-        await interaction.response.send_message(
-            f"⚖️ **محكمة ون بيس المجنونة**\n"
-            f"المتهم: {accused.mention}\n"
-            "الأدوار: قاضٍ / متهم / محامٍ. للمحامي والمتهم 30 ثانية لكل مرافعة، "
-            "ثم يصدر القاضي الحكم: مذنب أو بريء. ممنوع تكرار الحجج."
-        )
+    @app_commands.describe(accused="المتهم", lawyer="المحامي (اختياري)")
+    async def one_piece_court(self, interaction: discord.Interaction, accused: discord.Member,
+                              lawyer: Optional[discord.Member] = None):
+        if not await self.claim(interaction):
+            return
+        cid, ch = interaction.channel_id, interaction.channel
+        try:
+            await interaction.response.send_message(
+                f"⚖️ **محكمة ون بيس المجنونة** — أنا القاضي.\nالمتهم: {accused.mention}"
+                + (f"\nالمحامي: {lawyer.mention}" if lawyer else "")
+                + "\nلكل طرف 30 ثانية للمرافعة، ثم يصوّت الحضور.")
+            await ch.send(f"🎤 {accused.mention} مرافعتك الآن (30 ثانية)")
+            await asyncio.sleep(30)
+            if lawyer:
+                await ch.send(f"🎤 {lawyer.mention} مرافعتك الآن (30 ثانية)")
+                await asyncio.sleep(30)
+            view = Verdict(accused.id)
+            vm = await ch.send("🔨 **التصويت (20 ثانية):** هل المتهم مذنب؟", view=view)
+            await asyncio.sleep(20)
+            view.stop()
+            await vm.edit(view=None)
+            g = sum(view.votes.values())
+            i = len(view.votes) - g
+            verdict = "مذنب 🔨" if g > i else "بريء 🕊️"
+            await ch.send(f"⚖️ الحكم: {accused.mention} **{verdict}** (مذنب {g} / بريء {i})")
+        finally:
+            self.busy.discard(cid)
 
     # ------------------ اللعبة الجديدة: المجرم والأدوار ------------------
 
@@ -284,15 +487,20 @@ class MarcusGames(commands.Cog):
             await send_private(m, f"🕵️ دورك: **{role}**\nقدرتك: {ability}")
         await interaction.response.send_message(
             f"🕵️ بدأت لعبة كشف المجرم مع **{len(members)}** لاعبين.\n"
-            "تم إرسال الأدوار بالخاص. كل جولة سأرسل دليلًا عامًا للجميع ما عدا المجرم. "
-            "استخدم `/crime_clue` لإرسال دليل، و`/crime_vote` للتصويت، و`/crime_status` لعرض الحالة."
+            "تم إرسال الأدوار بالخاص. أنا الهوست: أرسل الأدلة للجميع ما عدا المجرم. "
+            "استخدموا `/crime_clue` لطلب دليل مني، و`/crime_vote` للتصويت، و`/crime_status` لعرض الحالة. المحقق يستخدم `/crime_investigate`."
         )
 
-    @app_commands.command(name="crime_clue", description="أرسل دليل الجولة في لعبة المجرم")
-    async def crime_clue(self, interaction: discord.Interaction, clue: str):
+    @app_commands.command(name="crime_clue", description="اطلب دليل الجولة من البوت")
+    async def crime_clue(self, interaction: discord.Interaction):
         game = self.crime_games.get(interaction.channel_id)
         if not game or not game.active:
             return await interaction.response.send_message("لا توجد لعبة مجرم نشطة.", ephemeral=True)
+        left = [c for c in CLUES if c not in game.clues]
+        if not left:
+            return await interaction.response.send_message("انتهت الأدلة المتاحة، صوّتوا الآن.", ephemeral=True)
+        clue = random.choice(left)
+        game.clues.append(clue)
         criminal_ids = {uid for uid, role in game.roles.items() if role == "مجرم"}
         for uid in game.players:
             if uid not in criminal_ids:
@@ -300,10 +508,27 @@ class MarcusGames(commands.Cog):
                 if member:
                     await send_private(member, f"📌 دليل الجولة {game.round_no}: {clue}")
         await interaction.response.send_message(
-            f"📌 تم إرسال دليل الجولة {game.round_no} للجميع ما عدا المجرم."
-        )
+            f"📌 أرسلت دليل الجولة {game.round_no} للجميع ما عدا المجرم.")
         game.round_no += 1
         game.votes.clear()
+
+    @app_commands.command(name="crime_investigate", description="للمحقق: افحص لاعبين اثنين")
+    async def crime_investigate(self, interaction: discord.Interaction,
+                                first: discord.Member, second: discord.Member):
+        game = self.crime_games.get(interaction.channel_id)
+        if not game or not game.active:
+            return await interaction.response.send_message("لا توجد لعبة مجرم نشطة.", ephemeral=True)
+        if game.roles.get(interaction.user.id) != "محقق":
+            return await interaction.response.send_message("هذا الأمر للمحقق فقط.", ephemeral=True)
+        if first.id == second.id or first.id not in game.players or second.id not in game.players:
+            return await interaction.response.send_message("اختر لاعبين مختلفين من اللاعبين.", ephemeral=True)
+        key = f"inv:{game.round_no}"
+        if key in game.used:
+            return await interaction.response.send_message("فحصت هذه الجولة بالفعل.", ephemeral=True)
+        game.used.add(key)
+        bad = any(game.roles.get(u.id) == "مجرم" for u in (first, second))
+        await interaction.response.send_message(
+            "⚠️ أحدهما أو كلاهما مجرم." if bad else "✅ كلاهما صالحان.", ephemeral=True)
 
     @app_commands.command(name="crime_vote", description="صوّت على اللاعب المشتبه به")
     async def crime_vote(self, interaction: discord.Interaction, suspect: discord.Member):
@@ -392,7 +617,7 @@ class MarcusGames(commands.Cog):
             f"👑 بدأت لعبة الملك! الملك هو {king.mention}.\n"
             f"عدد اللاعبين: **{len(members)}**. تم إرسال البطاقات بالخاص.\n"
             "الأوامر: `/king_order` لترتيب الكلام وقرارات الملك، `/king_vote` للتصويت، "
-            "`/king_status` للحالة، `/king_reveal` لكشف بطاقة لاعب (للهوست)."
+            "`/king_status` للحالة، `/king_pick` لاختيار الأمير والحارس والوزير، و`/king_reveal` للرحال."
         )
 
     @app_commands.command(name="king_order", description="أعلن قرارات الملك وترتيب الحديث")
@@ -440,7 +665,7 @@ class MarcusGames(commands.Cog):
             game.votes.clear()
             await interaction.channel.send(
                 f"👑 نتيجة التصويت: {interaction.guild.get_member(winner).mention} أصبح الملك الجديد!\n"
-                "على الملك الجديد اختيار الأمير والحارس والوزير عبر الهوست."
+                "على الملك الجديد اختيار الأمير والحارس والوزير عبر `/king_pick`."
             )
 
     @app_commands.command(name="king_status", description="اعرض حالة لعبة الملك")
@@ -454,15 +679,35 @@ class MarcusGames(commands.Cog):
             "الأدوار سرية."
         )
 
-    @app_commands.command(name="king_reveal", description="للهوست: اكشف بطاقة لاعب")
+    @app_commands.command(name="king_reveal", description="للرحال: اسأل البوت عن بطاقة لاعب")
     async def king_reveal(self, interaction: discord.Interaction, player: discord.Member):
         game = self.king_games.get(interaction.channel_id)
         if not game or not game.active:
             return await interaction.response.send_message("لا توجد لعبة ملك نشطة.", ephemeral=True)
-        if interaction.user.id not in game.players:
-            return await interaction.response.send_message("غير مصرح.", ephemeral=True)
+        if game.roles.get(interaction.user.id) != "الرحال":
+            return await interaction.response.send_message("هذا الأمر للرحال فقط.", ephemeral=True)
+        key = f"reveal:{game.round_no}"
+        if key in game.used:
+            return await interaction.response.send_message("سألت هذه الجولة بالفعل.", ephemeral=True)
+        game.used.add(key)
         role = game.roles.get(player.id, "غير معروف")
         await interaction.response.send_message(f"🃏 بطاقة {player.mention}: **{role}**", ephemeral=True)
+
+    @app_commands.command(name="king_pick", description="للملك: اختر الأمير والحارس والوزير")
+    async def king_pick(self, interaction: discord.Interaction, prince: discord.Member,
+                        guard: discord.Member, vizier: discord.Member):
+        game = self.king_games.get(interaction.channel_id)
+        if not game or not game.active:
+            return await interaction.response.send_message("لا توجد لعبة ملك نشطة.", ephemeral=True)
+        if interaction.user.id != game.king_id:
+            return await interaction.response.send_message("هذا الأمر للملك الحالي.", ephemeral=True)
+        picks = [(prince, "الأمير"), (guard, "الحارس"), (vizier, "الوزير")]
+        if len({m.id for m, _ in picks}) != 3 or any(m.id not in game.players or m.id == game.king_id for m, _ in picks):
+            return await interaction.response.send_message("اختر ثلاثة لاعبين مختلفين غير الملك.", ephemeral=True)
+        for m, title in picks:
+            await send_private(m, f"👑 الملك اختارك **{title}**. بطاقتك السرية ما تغيّرت.")
+        await interaction.response.send_message(
+            f"👑 الملك عيّن: الأمير {prince.mention}، الحارس {guard.mention}، الوزير {vizier.mention}.")
 
 
 async def setup(bot: commands.Bot):
