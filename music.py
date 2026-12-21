@@ -8,7 +8,7 @@ import asyncio
 import os
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import discord
 from discord import app_commands
@@ -53,6 +53,7 @@ class Track:
     url: str
     dur: int
     chan: str
+    alts: list = field(default_factory=list, repr=False)  # بدائل لو تعذّر تشغيل هذا المقطع (مثلاً DRM)
 
 
 def yt_title(url: str) -> str:
@@ -75,6 +76,8 @@ def search(q: str) -> list:
                      e.get("duration") or 0, e.get("channel") or e.get("uploader") or "")
                for e in info.get("entries", []) if e and (e.get("url") or e.get("id"))]
         if out:
+            for t in out:
+                t.alts = [x for x in out if x is not t]
             return out
     return []
 
@@ -206,14 +209,22 @@ class Player:
             self.idle = asyncio.create_task(self.leave_later())
             return
         self.cur = self.q.popleft()
-        try:
-            url = await asyncio.get_running_loop().run_in_executor(None, stream, self.cur.url)
-            self.vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url, **FF), volume=0.6), after=self.after)
-        except FileNotFoundError:
-            self.cur = None
-            return await self.channel.send("❌ ffmpeg غير مثبت على الاستضافة (أضف RAILPACK_DEPLOY_APT_PACKAGES).")
-        except Exception as e:
-            await self.channel.send(f"❌ ما قدرت أشغّل **{self.cur.title}**: {str(e)[:300]}")
+        loop, last = asyncio.get_running_loop(), None
+        for cand in [self.cur] + self.cur.alts[:3]:
+            try:
+                url = await loop.run_in_executor(None, stream, cand.url)
+                self.vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url, **FF), volume=0.6), after=self.after)
+                if cand is not self.cur:
+                    await self.channel.send(f"⚠️ **{self.cur.title}** ما يشتغل (محمي)، شغّلت بدله: **{cand.title}**")
+                    self.cur = cand
+                break
+            except FileNotFoundError:
+                self.cur = None
+                return await self.channel.send("❌ ffmpeg غير مثبت على الاستضافة (أضف RAILWAY_DEPLOY_APT_PACKAGES).")
+            except Exception as e:
+                last = e
+        else:
+            await self.channel.send(f"❌ ما قدرت أشغّل **{self.cur.title}**: {str(last)[:300]}")
             self.cur = None
             return await self.next()
         e = discord.Embed(title="🎵 يشتغل الحين", color=0xE74C3C,
@@ -253,7 +264,7 @@ class Music(commands.Cog):
                 return None, f"البوت شغّال في {p.vc.channel.mention}، ادخل نفس الروم."
         else:
             try:
-                vc = await ch.connect(timeout=20, self_deaf=True)
+                vc = await ch.connect(timeout=20)
             except Exception as e:
                 return None, f"❌ ما قدرت أدخل الروم: {str(e)[:300]}"
             p = self.players[i.guild_id] = Player(self, i.guild, i.channel, vc)
