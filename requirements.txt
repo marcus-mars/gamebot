@@ -2,3 +2,7 @@ discord.py
 yt-dlp
 PyNaCl
 davey
+discord.py[voice]>=2.7
+davey
+PyNaCl
+yt-dlp[default]
