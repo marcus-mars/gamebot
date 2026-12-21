@@ -54,11 +54,18 @@ def find(q: str) -> list:
         with ydl() as y:
             e = y.extract_info(q, download=False)
         return [Track(e.get("title", "؟"), e.get("webpage_url") or q, e.get("duration") or 0, e.get("uploader") or "")]
-    with ydl(extract_flat=True) as y:
-        info = y.extract_info(f"ytsearch5:{q}", download=False)
-    return [Track(e.get("title", "؟"), e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
-                  e.get("duration") or 0, e.get("channel") or e.get("uploader") or "")
-            for e in info.get("entries", []) if e]
+    for prefix in ("scsearch5", "ytsearch5"):  # ساوند كلاود أولاً (يوتيوب يحظر سيرفرات Railway)
+        try:
+            with ydl(extract_flat=True) as y:
+                info = y.extract_info(f"{prefix}:{q}", download=False)
+        except Exception:
+            continue
+        out = [Track(e.get("title", "؟"), e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
+                     e.get("duration") or 0, e.get("channel") or e.get("uploader") or "")
+               for e in info.get("entries", []) if e and (e.get("url") or e.get("id"))]
+        if out:
+            return out
+    return []
 
 
 def stream(url: str) -> str:
