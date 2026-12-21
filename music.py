@@ -111,24 +111,36 @@ class Controls(discord.ui.View):
 
 
 class Pick(discord.ui.View):
-    def __init__(self, p, results):
-        super().__init__(timeout=300)
-        self.p, self.res = p, results
-        sel = discord.ui.Select(placeholder="➕ أضف مقطعاً آخر للقائمة", options=[
+    """قائمة اختيار: اختر الأغنية المطلوبة من النتائج (يمكن اختيار أكثر من واحدة لإضافتها للقائمة)."""
+
+    def __init__(self, cog, results):
+        super().__init__(timeout=120)
+        self.cog, self.res, self.msg = cog, results, None
+        sel = discord.ui.Select(placeholder="🎵 اختر الأغنية", options=[
             discord.SelectOption(label=t.title[:100] or "؟", value=str(k), description=f"{fmt(t.dur)} • {t.chan}"[:100])
-            for k, t in enumerate(results) if k > 0])
+            for k, t in enumerate(results)])
         sel.callback = self.cb(sel)
         self.add_item(sel)
 
     def cb(self, sel):
         async def f(i):
-            v = self.p.vc
-            if self.p.closed or not (v and i.user.voice and i.user.voice.channel == v.channel):
-                return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+            if not i.user.voice or not i.user.voice.channel:
+                return await i.response.send_message("ادخل روم صوتي أول 🎙️", ephemeral=True)
+            await i.response.defer()
+            p, err = await self.cog.player_for(i)
+            if err:
+                return await i.followup.send(err, ephemeral=True)
             t = self.res[int(sel.values[0])]
-            await i.response.send_message(f"➕ {i.user.display_name} أضاف: **{t.title}**")
-            await self.p.add(t)
+            await i.followup.send(f"➕ {i.user.display_name} اختار: **{t.title}**")
+            await p.add(t)
         return f
+
+    async def on_timeout(self):
+        if self.msg:
+            try:
+                await self.msg.edit(view=None)
+            except discord.HTTPException:
+                pass
 
 
 class Player:
@@ -202,8 +214,23 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot, self.players = bot, {}
 
-    @app_commands.command(name="music", description="شغّل مقطعاً من يوتيوب في الروم الصوتي 🎵")
-    @app_commands.describe(query="اسم الأغنية أو رابط يوتيوب")
+    async def player_for(self, i):
+        """يرجع (المشغّل، رسالة خطأ). يدخل الروم الصوتي لو ما كان فيه."""
+        p, ch = self.players.get(i.guild_id), i.user.voice.channel
+        if p and p.vc and p.vc.is_connected():
+            if p.vc.channel != ch:
+                return None, f"البوت شغّال في {p.vc.channel.mention}، ادخل نفس الروم."
+        else:
+            try:
+                vc = await ch.connect(timeout=20, self_deaf=True)
+            except Exception as e:
+                return None, f"❌ ما قدرت أدخل الروم: {str(e)[:300]}"
+            p = self.players[i.guild_id] = Player(self, i.guild, i.channel, vc)
+        p.channel = i.channel
+        return p, None
+
+    @app_commands.command(name="music", description="ابحث عن أغنية واختر من النتائج لتشغيلها في الروم الصوتي 🎵")
+    @app_commands.describe(query="اسم الأغنية أو رابط")
     async def music(self, i: discord.Interaction, query: str):
         if not i.user.voice or not i.user.voice.channel:
             return await i.response.send_message("ادخل روم صوتي أول 🎙️", ephemeral=True)
@@ -211,25 +238,19 @@ class Music(commands.Cog):
         try:
             results = await asyncio.get_running_loop().run_in_executor(None, find, query)
         except Exception as e:
-            return await i.followup.send(f"❌ فشل البحث في يوتيوب: {str(e)[:300]}")
+            return await i.followup.send(f"❌ فشل البحث: {str(e)[:300]}")
         if not results:
             return await i.followup.send("ما لقيت شي بهذا الاسم 🤷")
-        p, ch = self.players.get(i.guild_id), i.user.voice.channel
-        if p and p.vc and p.vc.is_connected():
-            if p.vc.channel != ch:
-                return await i.followup.send(f"البوت شغّال في {p.vc.channel.mention}، ادخل نفس الروم.")
-        else:
-            try:
-                vc = await ch.connect(timeout=20, self_deaf=True)
-            except Exception as e:
-                return await i.followup.send(f"❌ ما قدرت أدخل الروم: {str(e)[:300]}")
-            p = self.players[i.guild_id] = Player(self, i.guild, i.channel, vc)
-        p.channel = i.channel
-        rows = "\n".join(f"{'▶️' if k == 0 else f'{k + 1}.'} **{t.title}** — {fmt(t.dur)}" for k, t in enumerate(results))
-        await i.followup.send(embed=discord.Embed(title="🔎 نتائج يوتيوب", description=(
-            rows + "\n\nأشغّل الأول الحين. تقدر تضيف غيره من القائمة تحت."), color=0xE74C3C),
-            view=Pick(p, results) if len(results) > 1 else discord.utils.MISSING)
-        await p.add(results[0])
+        if len(results) == 1:  # رابط مباشر: يشتغل على طول
+            p, err = await self.player_for(i)
+            if err:
+                return await i.followup.send(err)
+            await i.followup.send(f"🎵 **{results[0].title}**")
+            return await p.add(results[0])
+        rows = "\n".join(f"**{k + 1}.** {t.title} — {fmt(t.dur)} • {t.chan}" for k, t in enumerate(results))
+        view = Pick(self, results)
+        view.msg = await i.followup.send(embed=discord.Embed(title=f"🔎 نتائج البحث: {query[:100]}", description=(
+            rows + "\n\nاختر الأغنية من القائمة تحت."), color=0xE74C3C), view=view, wait=True)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
