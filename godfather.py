@@ -1,9 +1,11 @@
 """ردود البوت على "ولدي" ومنشن البوت: ردود خاصة للعراب (رتبة العراب / بوستر السيرفر) وردود ثانية لغيره."""
+import os
 import random
 import re
 import time
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -293,6 +295,44 @@ def pick(text: str, father: bool) -> str:
     return reply.replace("{t}", now)
 
 
+
+GEMINI_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+BASE = ("أنت بوت ديسكورد سعودي اسمه \"ولد بابا\" في سيرفر أصدقاء. تتكلم باللهجة السعودية العامية، وردودك قصيرة "
+        "(جملة إلى أربع جمل) وطبيعية، وتجاوب فعلاً على السؤال أو الكلام. لا تكتب أي منشن ولا تخرج عن الشخصية، "
+        "ولا تذكر أنك نموذج ذكاء اصطناعي. ممنوع المحتوى الجارح أو السب أو الأمور الدينية الحساسة.")
+FATHER_P = BASE + (" المتحدث معك هو بابا (العراب، بوستر السيرفر) وأنت ولده المطيع. خاطبه بـ\"يا بابا\" بحب واحترام "
+                   "ودلع، ونفّذ طلباته، وجاوب أسئلته بوضوح.")
+OTHERS_P = BASE + (" المتحدث معك شخص عادي مو بابا. أنت ما تتكلم بحرية إلا مع بابا، فرد عليه بأسلوب جاف شوي وساخر خفيف "
+                   "مع إنك تجاوب على سؤاله فعلاً، وذكّره أحياناً أنك تفضّل لما يكون بابا موجود. لا تكن مهيناً.")
+
+
+async def ask_ai(history: list, father: bool):
+    if not GEMINI_KEY:
+        return None
+    body = {
+        "system_instruction": {"parts": [{"text": FATHER_P if father else OTHERS_P}]},
+        "contents": history,
+        "generationConfig": {"maxOutputTokens": 800, "temperature": 0.9},
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
+            async with http.post(url, json=body, headers={"x-goog-api-key": GEMINI_KEY}) as r:
+                if r.status != 200:
+                    print("gemini error:", r.status, (await r.text())[:200])
+                    return None
+                data = await r.json()
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    except Exception as e:
+        print("gemini failed:", type(e).__name__)
+        return None
+    text = re.sub(r"<@[!&]?\d+>|@everyone|@here", "", text).strip()
+    return text[:1500] or None
+
+
 def is_godfather(m) -> bool:
     return isinstance(m, discord.Member) and (
         any(r.name == GODFATHER_ROLE for r in m.roles) or m.premium_since is not None)
@@ -301,6 +341,27 @@ def is_godfather(m) -> bool:
 class Godfather(commands.Cog):
     def __init__(self, bot):
         self.bot, self.last = bot, {}
+
+    async def history(self, m):
+        """آخر رسائل القناة كسياق للنموذج (الأقدم أولاً)."""
+        turns = []
+        async for x in m.channel.history(limit=8, before=m):
+            txt = x.content.strip()
+            if not txt:
+                continue
+            bot = x.author.id == self.bot.user.id
+            turns.append(("model" if bot else "user", txt if bot else f"{x.author.display_name}: {txt}"))
+        turns.reverse()
+        turns.append(("user", f"{m.author.display_name}: {m.clean_content}"))
+        out = []
+        for role, txt in turns:  # Gemini يطلب تناوب الأدوار: ندمج المتتالية
+            if out and out[-1]["role"] == role:
+                out[-1]["parts"][0]["text"] += "\n" + txt
+            else:
+                out.append({"role": role, "parts": [{"text": txt}]})
+        while out and out[0]["role"] != "user":
+            out.pop(0)
+        return out
 
     @commands.Cog.listener()
     async def on_message(self, m: discord.Message):
@@ -314,7 +375,12 @@ class Godfather(commands.Cog):
         if now - self.last.get(m.author.id, 0) < 4:
             return
         self.last[m.author.id] = now
-        text = pick(m.content, is_godfather(m.author))
+        father = is_godfather(m.author)
+        text = None
+        if GEMINI_KEY:
+            async with m.channel.typing():
+                text = await ask_ai(await self.history(m), father)
+        text = text or pick(m.content, father)
         try:
             await m.reply(text, mention_author=False)
         except discord.HTTPException:
