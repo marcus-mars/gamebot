@@ -1,4 +1,5 @@
 """ردود البوت على "ولدي" ومنشن البوت: ردود خاصة للعراب (رتبة العراب / بوستر السيرفر) وردود ثانية لغيره."""
+import asyncio
 import os
 import random
 import re
@@ -383,6 +384,8 @@ class Godfather(commands.Cog):
         text = text or pick(m.content, father)
         try:
             await m.reply(text, mention_author=False)
+            if (v := self.bot.get_cog("Voice")):
+                asyncio.create_task(v.speak_for(m.author, text))
         except discord.HTTPException:
             pass
 

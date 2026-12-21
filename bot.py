@@ -15,6 +15,7 @@ class Bot(commands.Bot):
         await self.load_extension("marcus_games")
         await self.load_extension("music")
         await self.load_extension("godfather")
+        await self.load_extension("voice")
         await self.tree.sync()
 
 

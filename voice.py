@@ -1,0 +1,160 @@
+"""كلام البوت في الروم الصوتي بالذكاء الاصطناعي (Gemini) بشخصية سانجي: /talk و /leave.
+ملاحظة: الصوت صوت جاهز من Gemini بأسلوب سانجي، وليس صوت الشخصية الأصلي. البوت لا يسمع الروم، يقرأ ما يُكتب له."""
+import asyncio
+import base64
+import io
+import os
+import re
+
+import aiohttp
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+KEY = os.getenv("GEMINI_API_KEY")
+TEXT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-lite-tts")
+VOICE = os.getenv("TTS_VOICE", "Algenib")  # صوت رجالي عميق وخشن قليلاً
+STYLE = "Say this in Arabic with a deep, smooth, slightly raspy, cool and gallant young man's voice, calm and charming: "
+API = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
+
+SANJI = ("أنت سانجي (فينسموك سانجي) طباخ طاقم قبعة القش في ون بيس، تتكلم باللهجة السعودية العامية بأسلوب سانجي: "
+         "طباخ شهم وأنيق، مهذب ورقيق جداً مع النساء، وتحب الطبخ والسجائر، وتغار من اللي حولك بخفة، وتسمي المطبخ مملكتك. "
+         "ردك قصير جداً (جملة إلى ثلاث جمل) لأنه يُنطق بصوت عالٍ، بدون رموز أو إيموجي أو منشن. "
+         "جاوب فعلاً على الكلام. إذا كان المتحدث هو بابا (العراب) فخاطبه بـ\"يا بابا\" باحترام ومحبة. ممنوع السب الجارح.")
+
+
+def clean(t: str) -> str:
+    t = re.sub(r"<[@#!&]+\d+>|@everyone|@here|https?://\S+", "", t)
+    return re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf*_`~|>]", "", t).strip()
+
+
+async def gemini(url, body):
+    for attempt in range(3):  # 503 مؤقت عند ازدحام النموذج
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40)) as http:
+            async with http.post(url, json=body, headers={"x-goog-api-key": KEY}) as r:
+                if r.status == 200:
+                    return await r.json()
+                print("gemini error:", r.status, (await r.text())[:100].replace("\n", " "))
+                if r.status not in (429, 500, 503):
+                    return None
+        await asyncio.sleep(1.5 * (attempt + 1))
+    return None
+
+
+async def sanji_text(user: str, msg: str, father: bool):
+    if not KEY:
+        return None
+    who = "المتحدث هو بابا (العراب)." if father else "المتحدث شخص عادي."
+    d = await gemini(API.format(TEXT_MODEL), {
+        "system_instruction": {"parts": [{"text": SANJI + " " + who}]},
+        "contents": [{"role": "user", "parts": [{"text": f"{user}: {msg}"}]}],
+        "generationConfig": {"maxOutputTokens": 400, "temperature": 0.9}})
+    try:
+        parts = d["candidates"][0]["content"]["parts"]
+        return clean("".join(p.get("text", "") for p in parts))[:400] or None
+    except Exception:
+        return None
+
+
+async def tts(text: str):
+    """يرجع بايتات wav أو None."""
+    if not KEY or not text:
+        return None
+    d = await gemini(API.format(TTS_MODEL), {
+        "contents": [{"parts": [{"text": STYLE + text[:400]}]}],
+        "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
+            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}}}})
+    try:
+        return base64.b64decode(d["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
+    except Exception:
+        return None
+
+
+def is_father(m) -> bool:
+    return isinstance(m, discord.Member) and (any(r.name == "العراب" for r in m.roles) or m.premium_since is not None)
+
+
+class Voice(commands.Cog):
+    def __init__(self, bot):
+        self.bot, self.locks, self.idle = bot, {}, {}
+
+    def lock(self, gid):
+        return self.locks.setdefault(gid, asyncio.Lock())
+
+    async def say(self, vc, text: str) -> bool:
+        """ينطق النص في الروم. يرجع False لو الروم مشغول بأغنية أو فشل التوليد."""
+        gid = vc.guild.id
+        async with self.lock(gid):
+            if not vc.is_connected() or vc.is_playing() or vc.is_paused():
+                return False
+            wav = await tts(clean(text))
+            if not wav or vc.is_playing():
+                return False
+            gain = min(2.0, self.bot.vols.get(gid, 0.6) * 1.5) if hasattr(self.bot, "vols") else 1.0
+            done = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(io.BytesIO(wav), pipe=True), volume=gain),
+                    after=lambda e: loop.call_soon_threadsafe(done.set))
+            await done.wait()
+        self.arm_idle(vc)
+        return True
+
+    def arm_idle(self, vc):
+        gid = vc.guild.id
+        if t := self.idle.get(gid):
+            t.cancel()
+
+        async def leave():
+            await asyncio.sleep(300)
+            music = self.bot.get_cog("Music")
+            if vc.is_connected() and not vc.is_playing() and not (music and gid in music.players):
+                await vc.disconnect()
+        self.idle[gid] = asyncio.create_task(leave())
+
+    async def speak_for(self, member, text: str):
+        """يُستدعى من ردود النص: ينطق فقط لو البوت موجود في نفس الروم الصوتي مع صاحب الرسالة."""
+        vc = member.guild.voice_client
+        if vc and vc.is_connected() and member.voice and member.voice.channel == vc.channel:
+            await self.say(vc, text)
+
+    @app_commands.command(name="talk", description="كلّم سانجي، يرد عليك بصوته في الروم الصوتي 🎙️")
+    @app_commands.describe(message="اكتب كلامك أو سؤالك")
+    async def talk(self, i: discord.Interaction, message: str):
+        if not i.user.voice or not i.user.voice.channel:
+            return await i.response.send_message("ادخل روم صوتي أول 🎙️", ephemeral=True)
+        if not KEY:
+            return await i.response.send_message("الذكاء الاصطناعي غير مفعّل (ما فيه GEMINI_API_KEY).", ephemeral=True)
+        await i.response.defer()
+        ch, vc = i.user.voice.channel, i.guild.voice_client
+        try:
+            if vc and vc.is_connected():
+                if vc.channel != ch:
+                    await vc.move_to(ch)
+            else:
+                vc = await ch.connect(timeout=20)
+        except Exception as e:
+            return await i.followup.send(f"❌ ما قدرت أدخل الروم: {str(e)[:200]}")
+        reply = await sanji_text(i.user.display_name, message, is_father(i.user))
+        if not reply:
+            return await i.followup.send("❌ ما قدرت أجيب رد الحين، جرب مرة ثانية.")
+        await i.followup.send(f"🍳 **سانجي:** {reply}")
+        if not await self.say(vc, reply):
+            await i.channel.send("🔇 ما قدرت أنطق الحين (فيه أغنية شغّالة أو فشل توليد الصوت)، الرد مكتوب فوق.")
+
+    @app_commands.command(name="leave", description="اخرج البوت من الروم الصوتي")
+    async def leave(self, i: discord.Interaction):
+        vc = i.guild.voice_client
+        music = self.bot.get_cog("Music")
+        p = music.players.get(i.guild_id) if music else None
+        if p:
+            await i.response.send_message("👋 خرجت")
+            return await p.close()
+        if vc and vc.is_connected():
+            await i.response.send_message("👋 خرجت")
+            return await vc.disconnect()
+        await i.response.send_message("ما أنا في روم صوتي.", ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(Voice(bot))
