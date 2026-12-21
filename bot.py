@@ -13,6 +13,7 @@ class Bot(commands.Bot):
     async def setup_hook(self):
         await self.load_extension("murder")
         await self.load_extension("marcus_games")
+        await self.load_extension("music")
         await self.tree.sync()
 
 

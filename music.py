@@ -1,0 +1,241 @@
+"""
+موسيقى يوتيوب في الروم الصوتي:  /music اسم الأغنية أو رابط
+يحتاج: ffmpeg + yt-dlp + PyNaCl + davey (انظر requirements.txt)
+اختياري: متغير YT_COOKIES (محتوى ملف cookies.txt) لو يوتيوب طلب تسجيل دخول.
+"""
+
+import asyncio
+import os
+import re
+from collections import deque
+from dataclasses import dataclass
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+import yt_dlp
+
+COOKIES = None
+if os.getenv("YT_COOKIES"):
+    COOKIES = "/tmp/yt_cookies.txt"
+    with open(COOKIES, "w", encoding="utf-8") as f:
+        f.write(os.getenv("YT_COOKIES"))
+
+FF = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", "options": "-vn"}
+
+
+def ydl(**o):
+    o = {"quiet": True, "no_warnings": True, "noplaylist": True, **o}
+    if COOKIES:
+        o["cookiefile"] = COOKIES
+    try:  # yt-dlp الحديث يحتاج بيئة JavaScript (node/deno) ليوتيوب
+        return yt_dlp.YoutubeDL({**o, "js_runtimes": {"deno": {}, "node": {}}})
+    except Exception:
+        return yt_dlp.YoutubeDL(o)
+
+
+def fmt(s) -> str:
+    s = int(s or 0)
+    if not s:
+        return "؟"
+    return f"{s // 3600}:{s % 3600 // 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+@dataclass
+class Track:
+    title: str
+    url: str
+    dur: int
+    chan: str
+
+
+def find(q: str) -> list:
+    if re.match(r"https?://", q):
+        with ydl() as y:
+            e = y.extract_info(q, download=False)
+        return [Track(e.get("title", "؟"), e.get("webpage_url") or q, e.get("duration") or 0, e.get("uploader") or "")]
+    with ydl(extract_flat=True) as y:
+        info = y.extract_info(f"ytsearch5:{q}", download=False)
+    return [Track(e.get("title", "؟"), e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
+                  e.get("duration") or 0, e.get("channel") or e.get("uploader") or "")
+            for e in info.get("entries", []) if e]
+
+
+def stream(url: str) -> str:
+    with ydl(format="bestaudio/best") as y:
+        return y.extract_info(url, download=False)["url"]
+
+
+class Controls(discord.ui.View):
+    def __init__(self, p):
+        super().__init__(timeout=None)
+        self.p = p
+
+    def ok(self, i) -> bool:
+        v = self.p.vc
+        return bool(v and i.user.voice and i.user.voice.channel == v.channel)
+
+    @discord.ui.button(label="إيقاف/متابعة", emoji="⏯️", style=discord.ButtonStyle.secondary)
+    async def pause(self, i, b):
+        if not self.ok(i):
+            return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+        v = self.p.vc
+        if v.is_paused():
+            v.resume(); msg = "▶️ تمت المتابعة"
+        elif v.is_playing():
+            v.pause(); msg = "⏸️ إيقاف مؤقت"
+        else:
+            msg = "ما فيه شي يشتغل"
+        await i.response.send_message(msg, ephemeral=True)
+
+    @discord.ui.button(label="تخطي", emoji="⏭️", style=discord.ButtonStyle.primary)
+    async def skip(self, i, b):
+        if not self.ok(i):
+            return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+        await i.response.send_message(f"⏭️ {i.user.display_name} تخطّى المقطع")
+        self.p.vc.stop()
+
+    @discord.ui.button(label="إيقاف", emoji="⏹️", style=discord.ButtonStyle.danger)
+    async def stop_(self, i, b):
+        if not self.ok(i):
+            return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+        await i.response.send_message("⏹️ تم إيقاف الموسيقى والخروج من الروم")
+        await self.p.close()
+
+
+class Pick(discord.ui.View):
+    def __init__(self, p, results):
+        super().__init__(timeout=300)
+        self.p, self.res = p, results
+        sel = discord.ui.Select(placeholder="➕ أضف مقطعاً آخر للقائمة", options=[
+            discord.SelectOption(label=t.title[:100] or "؟", value=str(k), description=f"{fmt(t.dur)} • {t.chan}"[:100])
+            for k, t in enumerate(results) if k > 0])
+        sel.callback = self.cb(sel)
+        self.add_item(sel)
+
+    def cb(self, sel):
+        async def f(i):
+            v = self.p.vc
+            if self.p.closed or not (v and i.user.voice and i.user.voice.channel == v.channel):
+                return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+            t = self.res[int(sel.values[0])]
+            await i.response.send_message(f"➕ {i.user.display_name} أضاف: **{t.title}**")
+            await self.p.add(t)
+        return f
+
+
+class Player:
+    def __init__(self, cog, guild, channel, vc):
+        self.cog, self.guild, self.channel, self.vc = cog, guild, channel, vc
+        self.q, self.cur, self.msg, self.idle, self.closed = deque(), None, None, None, False
+
+    async def add(self, t: Track):
+        self.q.append(t)
+        if self.cur is None:
+            await self.next()
+
+    def after(self, err):
+        if err:
+            print("player error:", err)
+        if not self.closed:
+            asyncio.run_coroutine_threadsafe(self.next(), self.cog.bot.loop)
+
+    async def next(self):
+        if self.closed:
+            return
+        if self.idle:
+            self.idle.cancel(); self.idle = None
+        if self.msg:
+            try:
+                await self.msg.edit(view=None)
+            except discord.HTTPException:
+                pass
+            self.msg = None
+        if not self.q:
+            self.cur = None
+            self.idle = asyncio.create_task(self.leave_later())
+            return
+        self.cur = self.q.popleft()
+        try:
+            url = await asyncio.get_running_loop().run_in_executor(None, stream, self.cur.url)
+            self.vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url, **FF), volume=0.6), after=self.after)
+        except FileNotFoundError:
+            self.cur = None
+            return await self.channel.send("❌ ffmpeg غير مثبت على الاستضافة (أضف RAILPACK_DEPLOY_APT_PACKAGES).")
+        except Exception as e:
+            await self.channel.send(f"❌ ما قدرت أشغّل **{self.cur.title}**: {str(e)[:300]}")
+            self.cur = None
+            return await self.next()
+        e = discord.Embed(title="🎵 يشتغل الحين", color=0xE74C3C,
+                          description=f"**[{self.cur.title}]({self.cur.url})**\n⏱️ {fmt(self.cur.dur)} • {self.cur.chan}")
+        if self.q:
+            e.set_footer(text=f"في القائمة: {len(self.q)}")
+        self.msg = await self.channel.send(embed=e, view=Controls(self))
+
+    async def leave_later(self):
+        await asyncio.sleep(120)
+        if self.cur is None and not self.q and not self.closed:
+            await self.channel.send("👋 خرجت من الروم الصوتي لعدم النشاط.")
+            await self.close()
+
+    async def close(self):
+        self.closed = True
+        if self.idle and self.idle is not asyncio.current_task():
+            self.idle.cancel()
+        self.q.clear()
+        if self.vc and self.vc.is_connected():
+            try:
+                await self.vc.disconnect()
+            except Exception:
+                pass
+        self.cog.players.pop(self.guild.id, None)
+
+
+class Music(commands.Cog):
+    def __init__(self, bot):
+        self.bot, self.players = bot, {}
+
+    @app_commands.command(name="music", description="شغّل مقطعاً من يوتيوب في الروم الصوتي 🎵")
+    @app_commands.describe(query="اسم الأغنية أو رابط يوتيوب")
+    async def music(self, i: discord.Interaction, query: str):
+        if not i.user.voice or not i.user.voice.channel:
+            return await i.response.send_message("ادخل روم صوتي أول 🎙️", ephemeral=True)
+        await i.response.defer()
+        try:
+            results = await asyncio.get_running_loop().run_in_executor(None, find, query)
+        except Exception as e:
+            return await i.followup.send(f"❌ فشل البحث في يوتيوب: {str(e)[:300]}")
+        if not results:
+            return await i.followup.send("ما لقيت شي بهذا الاسم 🤷")
+        p, ch = self.players.get(i.guild_id), i.user.voice.channel
+        if p and p.vc and p.vc.is_connected():
+            if p.vc.channel != ch:
+                return await i.followup.send(f"البوت شغّال في {p.vc.channel.mention}، ادخل نفس الروم.")
+        else:
+            try:
+                vc = await ch.connect(timeout=20, self_deaf=True)
+            except Exception as e:
+                return await i.followup.send(f"❌ ما قدرت أدخل الروم: {str(e)[:300]}")
+            p = self.players[i.guild_id] = Player(self, i.guild, i.channel, vc)
+        p.channel = i.channel
+        rows = "\n".join(f"{'▶️' if k == 0 else f'{k + 1}.'} **{t.title}** — {fmt(t.dur)}" for k, t in enumerate(results))
+        await i.followup.send(embed=discord.Embed(title="🔎 نتائج يوتيوب", description=(
+            rows + "\n\nأشغّل الأول الحين. تقدر تضيف غيره من القائمة تحت."), color=0xE74C3C),
+            view=Pick(p, results) if len(results) > 1 else discord.utils.MISSING)
+        await p.add(results[0])
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        if member.id == self.bot.user.id and after.channel is None:
+            p = self.players.pop(member.guild.id, None)
+            if p:
+                p.closed = True
+            return
+        p = self.players.get(member.guild.id)
+        if p and p.vc and p.vc.is_connected() and not [m for m in p.vc.channel.members if not m.bot]:
+            await p.channel.send("👋 الروم فاضي، خرجت.")
+            await p.close()
+
+
+async def setup(bot):
+    await bot.add_cog(Music(bot))
