@@ -384,12 +384,30 @@ async def play(i: discord.Interaction, game: app_commands.Choice[str], rounds: a
     await start_lobby(i, game.value, rounds)
 
 
+MG_GAMES = [
+    ("word_hint", "🎭 تحدي التلميحات"), ("story", "📖 قصة رقم عشوائي"), ("anime_quiz", "🍥 أسئلة أنمي"),
+    ("feud_general", "📝 لستة اللاعبين (عام)"), ("feud_anime", "📝 لستة اللاعبين (أنمي)"),
+    ("detective", "🕵️ المحقق والقضية"), ("hotel13", "🏨 الفندق رقم 13"), ("among", "🔎 المجرم بيننا"),
+    ("court", "⚖️ محكمة ون بيس"), ("crime", "🚔 كشف المجرم"), ("king", "👑 لعبة الملك"),
+]
+
+
+@bot.tree.command(name="game", description="قائمة ألعاب ماركوس")
+@app_commands.choices(game=[app_commands.Choice(name=n, value=k) for k, n in MG_GAMES])
+async def game(i: discord.Interaction, game: app_commands.Choice[str]):
+    cog = bot.get_cog("MarcusGames")
+    if not cog:
+        return await i.response.send_message("ألعاب ماركوس غير محمّلة", ephemeral=True)
+    await cog.start(i, game.value)
+
+
 @bot.tree.command(name="stop", description="إيقاف اللعبة الحالية")
 async def stop(i: discord.Interaction):
     s = sessions.get(i.channel_id)
     if not s: return await i.response.send_message("ما فيه لعبة", ephemeral=True)
     if not is_mod(i): return await deny(i)
     s.stop = True
+    if getattr(s, "game", "") == "marcus": s.done.set()
     if s.cur: s.cur["ev"].set()
     await i.response.send_message("⏹️ بتتوقف اللعبة بعد الجولة الحالية وتطلع النتائج")
 
