@@ -16,18 +16,24 @@ from discord.ext import commands
 import yt_dlp
 
 COOKIES = None
-if os.getenv("YT_COOKIES"):
+_raw = (os.getenv("YT_COOKIES") or "").strip()
+if _raw and ("\t" in _raw) and ("youtube" in _raw or "google" in _raw):  # صيغة Netscape فقط، وإلا نتجاهلها
     COOKIES = "/tmp/yt_cookies.txt"
     with open(COOKIES, "w", encoding="utf-8") as f:
-        f.write(os.getenv("YT_COOKIES"))
+        f.write(_raw + "\n")
+elif _raw:
+    print("YT_COOKIES ignored: not a valid cookies.txt")
+
+YT_RE = re.compile(r"https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/", re.I)
 
 FF = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", "options": "-vn"}
 
 
 def ydl(**o):
     o = {"quiet": True, "no_warnings": True, "noplaylist": True, **o}
-    if COOKIES:
+    if COOKIES and o.pop("yt", False):  # الكوكيز ليوتيوب فقط
         o["cookiefile"] = COOKIES
+    o.pop("yt", None)
     try:  # yt-dlp الحديث يحتاج بيئة JavaScript (node/deno) ليوتيوب
         return yt_dlp.YoutubeDL({**o, "js_runtimes": {"deno": {}, "node": {}}})
     except Exception:
@@ -49,16 +55,21 @@ class Track:
     chan: str
 
 
-def find(q: str) -> list:
-    if re.match(r"https?://", q):
-        with ydl() as y:
-            e = y.extract_info(q, download=False)
-        return [Track(e.get("title", "؟"), e.get("webpage_url") or q, e.get("duration") or 0, e.get("uploader") or "")]
-    for prefix in ("scsearch5", "ytsearch5"):  # ساوند كلاود أولاً (يوتيوب يحظر سيرفرات Railway)
+def yt_title(url: str) -> str:
+    """عنوان فيديو يوتيوب بدون تسجيل دخول (oEmbed)، للبحث عنه في ساوند كلاود."""
+    import json, urllib.parse, urllib.request
+    u = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+    with urllib.request.urlopen(u, timeout=10) as r:
+        return json.load(r).get("title", "")
+
+
+def search(q: str) -> list:
+    for prefix, yt in (("scsearch5", False), ("ytsearch5", True)):  # ساوند كلاود أولاً (يوتيوب يحظر سيرفرات Railway)
         try:
-            with ydl(extract_flat=True) as y:
+            with ydl(extract_flat=True, yt=yt) as y:
                 info = y.extract_info(f"{prefix}:{q}", download=False)
-        except Exception:
+        except Exception as e:
+            print("search failed:", prefix, str(e)[:150])
             continue
         out = [Track(e.get("title", "؟"), e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
                      e.get("duration") or 0, e.get("channel") or e.get("uploader") or "")
@@ -68,8 +79,28 @@ def find(q: str) -> list:
     return []
 
 
+def find(q: str) -> list:
+    if re.match(r"https?://", q):
+        try:
+            with ydl(yt=bool(YT_RE.match(q))) as y:
+                e = y.extract_info(q, download=False)
+            return [Track(e.get("title", "؟"), e.get("webpage_url") or q, e.get("duration") or 0, e.get("uploader") or "")]
+        except Exception as err:
+            if not YT_RE.match(q):
+                raise
+            print("youtube link failed:", str(err)[:150])
+            try:  # يوتيوب يرفض السيرفر: نجيب العنوان ونبحث عنه في ساوند كلاود
+                title = yt_title(q)
+            except Exception:
+                title = ""
+            if not title:
+                raise
+            return search(title)
+    return search(q)
+
+
 def stream(url: str) -> str:
-    with ydl(format="bestaudio/best") as y:
+    with ydl(format="bestaudio/best", yt=bool(YT_RE.match(url))) as y:
         return y.extract_info(url, download=False)["url"]
 
 
