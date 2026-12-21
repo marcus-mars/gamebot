@@ -350,3 +350,4 @@ class Music(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Music(bot))
+await bot.load_extension("diag")
