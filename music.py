@@ -26,6 +26,8 @@ elif _raw:
 
 YT_RE = re.compile(r"https?://(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/", re.I)
 
+DEFAULT_VOL, MAX_VOL = 0.6, 2.0  # الصوت الافتراضي 60% والحد الأعلى 200%
+
 FF = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", "options": "-vn"}
 
 
@@ -129,6 +131,21 @@ class Controls(discord.ui.View):
             msg = "ما فيه شي يشتغل"
         await i.response.send_message(msg, ephemeral=True)
 
+    def _vol(self, d):
+        return self.p.cog.set_volume(self.p.guild.id, self.p.vol + d)
+
+    @discord.ui.button(label="خفض", emoji="🔉", style=discord.ButtonStyle.secondary)
+    async def vol_down(self, i, b):
+        if not self.ok(i):
+            return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+        await i.response.send_message(f"🔉 الصوت {round(self._vol(-0.1) * 100)}%", ephemeral=True)
+
+    @discord.ui.button(label="رفع", emoji="🔊", style=discord.ButtonStyle.secondary)
+    async def vol_up(self, i, b):
+        if not self.ok(i):
+            return await i.response.send_message("لازم تكون في نفس الروم الصوتي 🎙️", ephemeral=True)
+        await i.response.send_message(f"🔊 الصوت {round(self._vol(0.1) * 100)}%", ephemeral=True)
+
     @discord.ui.button(label="تخطي", emoji="⏭️", style=discord.ButtonStyle.primary)
     async def skip(self, i, b):
         if not self.ok(i):
@@ -181,6 +198,7 @@ class Player:
     def __init__(self, cog, guild, channel, vc):
         self.cog, self.guild, self.channel, self.vc = cog, guild, channel, vc
         self.q, self.cur, self.msg, self.idle, self.closed = deque(), None, None, None, False
+        self.vol = cog.vols.get(guild.id, DEFAULT_VOL)
 
     async def add(self, t: Track):
         self.q.append(t)
@@ -213,7 +231,7 @@ class Player:
         for cand in [self.cur] + self.cur.alts[:3]:
             try:
                 url = await loop.run_in_executor(None, stream, cand.url)
-                self.vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url, **FF), volume=0.6), after=self.after)
+                self.vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url, **FF), volume=self.vol), after=self.after)
                 if cand is not self.cur:
                     await self.channel.send(f"⚠️ **{self.cur.title}** ما يشتغل (محمي)، شغّلت بدله: **{cand.title}**")
                     self.cur = cand
@@ -254,7 +272,25 @@ class Player:
 
 class Music(commands.Cog):
     def __init__(self, bot):
-        self.bot, self.players = bot, {}
+        self.bot, self.players, self.vols = bot, {}, {}
+        bot.vols = self.vols  # صوت كل سيرفر، يشاركه كوج الكلام
+
+    def set_volume(self, gid: int, v: float) -> float:
+        v = max(0.0, min(MAX_VOL, round(v, 2)))
+        self.vols[gid] = v
+        p = self.players.get(gid)
+        if p:
+            p.vol = v
+            src = p.vc.source if p.vc else None
+            if isinstance(src, discord.PCMVolumeTransformer):
+                src.volume = v
+        return v
+
+    @app_commands.command(name="volume", description="غيّر مستوى صوت البوت (0 إلى 200)")
+    @app_commands.describe(level="النسبة المئوية، 100 = صوت عالي، 60 = الافتراضي")
+    async def volume(self, i: discord.Interaction, level: app_commands.Range[int, 0, 200]):
+        v = self.set_volume(i.guild_id, level / 100)
+        await i.response.send_message(f"🔊 تم ضبط الصوت على **{round(v * 100)}%**")
 
     async def player_for(self, i):
         """يرجع (المشغّل، رسالة خطأ). يدخل الروم الصوتي لو ما كان فيه."""
@@ -264,7 +300,12 @@ class Music(commands.Cog):
                 return None, f"البوت شغّال في {p.vc.channel.mention}، ادخل نفس الروم."
         else:
             try:
-                vc = await ch.connect(timeout=20)
+                vc = i.guild.voice_client
+                if vc and vc.is_connected():
+                    if vc.channel != ch:
+                        await vc.move_to(ch)
+                else:
+                    vc = await ch.connect(timeout=20)
             except Exception as e:
                 return None, f"❌ ما قدرت أدخل الروم: {str(e)[:300]}"
             p = self.players[i.guild_id] = Player(self, i.guild, i.channel, vc)
