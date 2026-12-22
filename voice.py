@@ -15,6 +15,7 @@ KEY = os.getenv("GEMINI_API_KEY")
 TEXT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-lite-tts")
 VOICE = os.getenv("TTS_VOICE", "Algenib")  # صوت رجالي عميق وخشن قليلاً
+MOTHER_ROLE = "ابو عابد"
 STYLE = "Say this in Arabic with a deep, smooth, slightly raspy, cool and gallant young man's voice, calm and charming: "
 API = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 
@@ -45,10 +46,13 @@ async def gemini(url, body):
     return None
 
 
-async def sanji_text(user: str, msg: str, father: bool):
+async def sanji_text(user: str, msg: str, parent: str | None):
     if not KEY:
         return None
-    who = "المتحدث هو بابا (العراب)." if father else "المتحدث شخص عادي."
+    who = {
+        "father": "المتحدث هو بابا (العراب).",
+        "mother": "المتحدث هو أمك، صاحبة رتبة أبو عابد. خاطبها بـ\"يا أمي\" بمحبة واحترام.",
+    }.get(parent, "المتحدث شخص عادي.")
     d = await gemini(API.format(TEXT_MODEL), {
         "system_instruction": {"parts": [{"text": SANJI + " " + who}]},
         "contents": [{"role": "user", "parts": [{"text": f"{user}: {msg}"}]}],
@@ -101,8 +105,15 @@ def audio_input_options(mime_type: str) -> str | None:
     return None
 
 
-def is_father(m) -> bool:
-    return isinstance(m, discord.Member) and (any(r.name == "العراب" for r in m.roles) or m.premium_since is not None)
+def parent_of(m) -> str | None:
+    if not isinstance(m, discord.Member):
+        return None
+    roles = {r.name.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا") for r in m.roles}
+    if MOTHER_ROLE in roles:
+        return "mother"
+    if "العراب" in roles or m.premium_since is not None:
+        return "father"
+    return None
 
 
 class Voice(commands.Cog):
@@ -183,7 +194,7 @@ class Voice(commands.Cog):
                 vc = await ch.connect(timeout=20)
         except Exception as e:
             return await i.followup.send(f"❌ ما قدرت أدخل الروم: {str(e)[:200]}")
-        reply = await sanji_text(i.user.display_name, message, is_father(i.user))
+        reply = await sanji_text(i.user.display_name, message, parent_of(i.user))
         if not reply:
             return await i.followup.send("❌ ما قدرت أجيب رد الحين، جرب مرة ثانية.")
         await i.followup.send(f"🍳 **سانجي:** {reply}")

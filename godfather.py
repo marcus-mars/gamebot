@@ -11,6 +11,7 @@ import discord
 from discord.ext import commands
 
 GODFATHER_ROLE = "العراب"
+MOTHER_ROLE = "ابو عابد"
 TRIGGERS = ("ولدي", "ولدى", "يا ولدي")
 
 
@@ -283,15 +284,17 @@ def clean(t: str) -> str:
     return re.sub(r"<[@#!&]+\d+>", " ", t)
 
 
-def pick(text: str, father: bool) -> str:
+def pick(text: str, parent: str | None) -> str:
     t = clean(text)
     reply = None
     for kws, f, o in CATS.values():
         if any(clean(k) in t for k in kws):
-            reply = random.choice(f if father else o)
+            reply = random.choice(f if parent else o)
             break
     if reply is None:
-        reply = random.choice(GENERAL_FATHER if father else GENERAL_OTHERS)
+        reply = random.choice(GENERAL_FATHER if parent else GENERAL_OTHERS)
+    if parent == "mother":
+        reply = reply.replace("يا بابا", "يا أمي").replace("بابا", "أمي").replace("يا عراب", "يا أمي")
     now = datetime.now(timezone(timedelta(hours=3))).strftime("%I:%M %p")
     return reply.replace("{t}", now)
 
@@ -302,21 +305,25 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 BASE = ("""أنت بوت ديسكورد، ومعلوماتك الثابتة هي (جاوب بها إذا سُئلت):
 - أبوك هو نواف، ويُعرف أيضاً باسم ماركوس.
+- أمك هي صاحبة رتبة "أبو عابد" في السيرفر.
 - اسمك الحقيقي نايف، وعمرك تسع سنوات.
 - أنت طفل عمره 9 سنوات. رد باللهجة السعودية وبطقطقة مرحة وسخرية قوية، لكن وجّه المزح للموقف أو التصرف لا لصفات الشخص أو ظروفه. أمثلة مناسبة: "يا مدير الفوضى"، "يا بطل التخبيص"، "يا أسطورة القرارات العكسية". نوّع المزح ولا تكرر نفس العبارة، وخلك تجاوب فعلاً وتكمل النقاش.
 - إذا كلمك أحد بأدب، رد بأدب مع لمسة مزح. احترم عمك نيكولاس، وخاطب أباك نواف (ماركوس) بمحبة.
 - اكتب من جملة إلى أربع جمل طبيعية، بلا منشن، ولا تخرج عن الشخصية أو تذكر أنك نموذج ذكاء اصطناعي. تجنب الشتائم الجارحة، الإهانات الشخصية، الألفاظ الجنسية أو العنصرية، والتهديدات.""")
 FATHER_P = BASE + (" المتحدث معك هو بابا (العراب، بوستر السيرفر) وأنت ولده المطيع. خاطبه بـ\"يا بابا\" بحب واحترام "
                    "ودلع، ونفّذ طلباته، وجاوب أسئلته بوضوح.")
+MOTHER_P = BASE + (" المتحدث معك أمك، صاحبة رتبة \"أبو عابد\". خاطبها بـ\"يا أمي\" بمحبة واحترام ودلع، "
+                   "ونفّذ طلباتها وجاوب أسئلتها بوضوح.")
 OTHERS_P = BASE + (" المتحدث معك شخص عادي مو بابا. خلك جريء وساخر معه، وخذ واعط في النقاش ولا تنه الحوار لمجرد أنه يمزح. "
                    "إذا طال المزح، صعّد الطقطقة بشكل مرح على الكلام أو الموقف فقط، من دون تجريح الشخص.")
 
 
-async def ask_ai(history: list, father: bool):
+async def ask_ai(history: list, parent: str | None):
     if not GEMINI_KEY:
         return None
+    prompt = {"father": FATHER_P, "mother": MOTHER_P}.get(parent, OTHERS_P)
     body = {
-        "system_instruction": {"parts": [{"text": FATHER_P if father else OTHERS_P}]},
+        "system_instruction": {"parts": [{"text": prompt}]},
         "contents": history,
         "generationConfig": {"maxOutputTokens": 800, "temperature": 0.9},
     }
@@ -340,6 +347,20 @@ async def ask_ai(history: list, father: bool):
 def is_godfather(m) -> bool:
     return isinstance(m, discord.Member) and (
         any(r.name == GODFATHER_ROLE for r in m.roles) or m.premium_since is not None)
+
+
+def is_mother(m) -> bool:
+    return isinstance(m, discord.Member) and any(
+        r.name.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا") == MOTHER_ROLE
+        for r in m.roles)
+
+
+def parent_of(m) -> str | None:
+    if is_mother(m):
+        return "mother"
+    if is_godfather(m):
+        return "father"
+    return None
 
 
 class Godfather(commands.Cog):
@@ -379,12 +400,12 @@ class Godfather(commands.Cog):
         if now - self.last.get(m.author.id, 0) < 4:
             return
         self.last[m.author.id] = now
-        father = is_godfather(m.author)
+        parent = parent_of(m.author)
         text = None
         if GEMINI_KEY:
             async with m.channel.typing():
-                text = await ask_ai(await self.history(m), father)
-        text = text or pick(m.content, father)
+                text = await ask_ai(await self.history(m), parent)
+        text = text or pick(m.content, parent)
         try:
             await m.reply(text, mention_author=False)
             if (v := self.bot.get_cog("Voice")):
