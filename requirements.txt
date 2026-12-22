@@ -1,8 +1,8 @@
 discord.py
 yt-dlp
 PyNaCl
-davey
+# discord.py 2.7.1 does not handle DAVE transitions in davey 0.2.x correctly.
+davey>=0.1.0,<0.2.0
 discord.py[voice]>=2.7
-davey
 PyNaCl
 yt-dlp[default]
