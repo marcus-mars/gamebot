@@ -35,7 +35,7 @@ async def gemini(url, body):
             async with http.post(url, json=body, headers={"x-goog-api-key": KEY}) as r:
                 if r.status == 200:
                     return await r.json()
-                print("gemini error:", r.status, (await r.text())[:100].replace("\n", " "))
+                print("gemini error:", r.status, (await r.text())[:500].replace("\n", " "))
                 if r.status not in (429, 500, 503):
                     return None
         await asyncio.sleep(1.5 * (attempt + 1))
@@ -58,17 +58,44 @@ async def sanji_text(user: str, msg: str, father: bool):
 
 
 async def tts(text: str):
-    """يرجع بايتات wav أو None."""
+    """يرجع بيانات الصوت ونوعها أو None إذا لم يُرجع Gemini صوتاً."""
     if not KEY or not text:
         return None
     d = await gemini(API.format(TTS_MODEL), {
         "contents": [{"parts": [{"text": STYLE + text[:400]}]}],
         "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
             "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}}}})
-    try:
-        return base64.b64decode(d["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
-    except Exception:
+    if not d:
         return None
+    try:
+        for candidate in d["candidates"]:
+            for part in candidate["content"]["parts"]:
+                audio = part.get("inlineData")
+                if audio and audio.get("data"):
+                    return base64.b64decode(audio["data"]), audio.get("mimeType", "")
+    except (KeyError, TypeError, ValueError):
+        pass
+    candidates = []
+    for candidate in d.get("candidates", []):
+        content = candidate.get("content") or {}
+        parts = content.get("parts") or []
+        candidates.append({
+            "finish_reason": candidate.get("finishReason"),
+            "part_keys": [list(part.keys()) for part in parts if isinstance(part, dict)],
+        })
+    print("Gemini TTS response contained no audio:",
+          {"model": TTS_MODEL,
+           "prompt_feedback": d.get("promptFeedback"),
+           "candidates": candidates})
+    return None
+
+
+def audio_input_options(mime_type: str) -> str | None:
+    if mime_type.startswith(("audio/pcm", "audio/L16")):
+        rate = re.search(r"rate=(\d+)", mime_type)
+        sample_format = "s16be" if mime_type.startswith("audio/L16") else "s16le"
+        return f"-f {sample_format} -ar {rate.group(1) if rate else 24000} -ac 1"
+    return None
 
 
 def is_father(m) -> bool:
@@ -82,23 +109,41 @@ class Voice(commands.Cog):
     def lock(self, gid):
         return self.locks.setdefault(gid, asyncio.Lock())
 
-    async def say(self, vc, text: str) -> bool:
-        """ينطق النص في الروم. يرجع False لو الروم مشغول بأغنية أو فشل التوليد."""
+    async def say(self, vc, text: str) -> str | None:
+        """ينطق النص، ويرجع سبباً مفهوماً عند تعذر ذلك."""
         gid = vc.guild.id
         async with self.lock(gid):
-            if not vc.is_connected() or vc.is_playing() or vc.is_paused():
-                return False
-            wav = await tts(clean(text))
-            if not wav or vc.is_playing():
-                return False
+            if not vc.is_connected():
+                return "البوت غير متصل بالروم الصوتي."
+            if vc.is_playing() or vc.is_paused():
+                return "البوت مشغول بتشغيل صوت آخر؛ أوقف الموسيقى ثم جرّب."
+            audio = await tts(clean(text))
+            if not audio:
+                return "تعذّر توليد الصوت من Gemini. راجع سجلات Railway وابحث عن `gemini error` أو `Gemini TTS response contained no audio`."
+            if vc.is_playing() or vc.is_paused():
+                return "بدأ تشغيل صوت آخر أثناء تجهيز الرد؛ أوقفه ثم جرّب."
+            data, mime_type = audio
             gain = min(2.0, self.bot.vols.get(gid, 0.6) * 1.5) if hasattr(self.bot, "vols") else 1.0
             done = asyncio.Event()
             loop = asyncio.get_running_loop()
-            vc.play(discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(io.BytesIO(wav), pipe=True), volume=gain),
-                    after=lambda e: loop.call_soon_threadsafe(done.set))
+            playback_errors = []
+
+            def after(error):
+                if error:
+                    playback_errors.append(error)
+                loop.call_soon_threadsafe(done.set)
+
+            ffmpeg_options = audio_input_options(mime_type)
+            source = discord.FFmpegPCMAudio(
+                io.BytesIO(data), pipe=True, before_options=ffmpeg_options)
+            vc.play(discord.PCMVolumeTransformer(source, volume=gain),
+                    after=after)
             await done.wait()
+            if playback_errors:
+                print("voice playback error:", repr(playback_errors[0]))
+                return "تعذّر تشغيل الصوت في Discord. راجع سجلات Railway للتفاصيل."
         self.arm_idle(vc)
-        return True
+        return None
 
     def arm_idle(self, vc):
         gid = vc.guild.id
@@ -139,8 +184,8 @@ class Voice(commands.Cog):
         if not reply:
             return await i.followup.send("❌ ما قدرت أجيب رد الحين، جرب مرة ثانية.")
         await i.followup.send(f"🍳 **سانجي:** {reply}")
-        if not await self.say(vc, reply):
-            await i.channel.send("🔇 ما قدرت أنطق الحين (فيه أغنية شغّالة أو فشل توليد الصوت)، الرد مكتوب فوق.")
+        if error := await self.say(vc, reply):
+            await i.channel.send(f"🔇 {error} الرد مكتوب فوق.")
 
     @app_commands.command(name="leave", description="اخرج البوت من الروم الصوتي")
     async def leave(self, i: discord.Interaction):
