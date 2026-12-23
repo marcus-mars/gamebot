@@ -27,6 +27,20 @@ bot.sessions = sessions
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 
+@bot.event
+async def on_ready():
+    print(f"Discord bot online: {bot.user} ({bot.user.id})")
+    print(f"Connected to {len(bot.guilds)} server(s)")
+    guild_id = os.getenv("DISCORD_GUILD_ID", "").strip()
+    if guild_id:
+        try:
+            guild = discord.Object(id=int(guild_id))
+            await bot.tree.sync(guild=guild)
+            print(f"Slash commands synced to guild {guild_id}")
+        except (TypeError, ValueError):
+            print("DISCORD_GUILD_ID must contain a numeric server ID")
+
+
 def norm(s):
     s = s.translate(AR).strip().lower()
     s = re.sub("[\u064B-\u0652\u0640]", "", s)
@@ -461,4 +475,11 @@ async def lock(i: discord.Interaction): await do_lock(i, True)
 async def unlock(i: discord.Interaction): await do_lock(i, False)
 
 
-bot.run(os.getenv("DISCORD_TOKEN"))
+token = os.getenv("DISCORD_TOKEN", "").strip()
+if not token:
+    raise RuntimeError(
+        "DISCORD_TOKEN is missing. Add it to the deployment environment variables "
+        "using the Discord bot token."
+    )
+
+bot.run(token)
